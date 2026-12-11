@@ -11,12 +11,11 @@ To update, extract the new zip over the old folder and click the reload icon on 
 
 ## Usage
 
-Scroll through your Facebook feed. Each post with at least one share gets an `N shares` link in its action row, next to Like, Comment and Share.
+Scroll through your Facebook feed. Each post with at least one share gets an `N shares` link in its action row, next to Like, Comment and Share. In the Reels viewer, look for the two-person icon under the Share button.
 
 - **Hover** the link to see the first few sharers' names.
 - **Click** it for the full list of visible sharers, with avatars, captions, privacy and a timestamp that links to each sharer's post.
 
 ## Not supported
 
-- Reels
 - Sponsored posts

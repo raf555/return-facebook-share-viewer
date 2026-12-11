@@ -2,7 +2,7 @@
 
 Brings back the list of people who shared a Facebook post, which Facebook removed without notice in late 2025.
 
-It works on your news feed, profiles, pages, groups and photo pages, including posts you open in a popup or a new tab.
+It works on your news feed, profiles, pages, groups, photo pages and the Reels viewer, including posts you open in a popup or a new tab.
 
 ## Install
 
@@ -21,6 +21,10 @@ Scroll through your Facebook feed. Each post with at least one share gets an `N 
 
 - **Hover** the link to see the first few sharers' names.
 - **Click** it for the full list of visible sharers, with avatars, captions and privacy. Each sharer's timestamp links to their post.
+
+In the Reels viewer, the link is a two-person icon with the share count, under Facebook's Share button on the right. It works the same way.
+
+Facebook returns only the sharers you're allowed to see, often 1 or 2 per request, so the full list of a post with hundreds of shares fills in over several seconds. The list shows how many shares it has checked so far.
 
 ## Settings
 
@@ -66,11 +70,11 @@ An ad's "Sponsored" label isn't a real permalink, so there's no post id to look 
 **A few posts still get no link.**
 Some post types expose no id the extension recognizes, even after it focuses their timestamp, and the extension skips them. It also skips the focus step while you type in a comment box or any other field, so it won't take your cursor. Those posts get their link when they scroll back into view with nothing focused.
 
-**Reels are not supported.**
-That includes most videos: Facebook now redirects `/watch/?v=` and `/videos/<id>` links to `/reel/<id>`. A reel's page has a different layout, and the extension doesn't add a link there yet.
+**Reels need Facebook in English.**
+The extension finds a reel's Share button by its `Share, N shares` label, which Facebook translates.
 
 **Reshares may show the original post's count.**
-When someone reshares a post, Facebook sometimes renders only the original post's pfbid. The extension accepts a pfbid only when it belongs to the post's own author. We haven't tested this on live reshares yet.
+When someone reshares a post, Facebook sometimes renders only the original post's pfbid. The extension accepts a pfbid only when it belongs to the post's own author. In a live test of 10 reshares with shares, every count matched Facebook's own.
 
 **Rate limiting.**
 Fast scrolling through a long feed fires many API calls in a few seconds. Facebook may rate-limit them, and some posts then miss their share count.
