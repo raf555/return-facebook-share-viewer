@@ -17,6 +17,42 @@
   text-decoration: underline;
 }
 
+/* Reels viewer: an icon in the right-hand rail, under FB's Share button,
+   sized and coloured like the rail's own icons */
+.fbsr-link-container.fbsr-reel {
+  justify-content: center;
+  padding: 0;
+  margin: 0 0 4px;
+}
+
+.fbsr-reel .fbsr-link,
+.__fb-dark-mode .fbsr-reel .fbsr-link {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  width: 48px;
+  min-height: 56px;
+  border-radius: 8px;
+  color: #e4e6eb;
+}
+
+.fbsr-reel-count {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.fbsr-reel .fbsr-link:hover {
+  background: rgba(255, 255, 255, 0.1);
+  text-decoration: none;
+}
+
+.fbsr-reel .fbsr-link:focus-visible {
+  outline: 2px solid #e4e6eb;
+  outline-offset: 2px;
+}
+
 /* Dark mode adapts to Facebook's body class */
 html[data-theme="dark"] .fbsr-link,
 .__fb-dark-mode .fbsr-link {

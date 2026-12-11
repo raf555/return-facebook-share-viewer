@@ -3,9 +3,14 @@ name: Release
 on:
   workflow_dispatch:
     inputs:
-      version:
-        description: "Version to release, e.g. 0.5.0 (no leading v)"
-        required: true
+      bump:
+        description: "Part of the version to bump: patch (0.5.0 -> 0.5.1), minor (-> 0.6.0) or major (-> 1.0.0)"
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+        default: patch
 
 permissions:
   contents: write
@@ -13,22 +18,41 @@ permissions:
 jobs:
   release:
     runs-on: ubuntu-latest
-    env:
-      VERSION: ${{ inputs.version }}
-      TAG: v${{ inputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: main
           fetch-depth: 0
 
-      - name: Check version
+      - name: Work out the next version
+        env:
+          BUMP: ${{ inputs.bump }}
         run: |
-          # Chrome accepts 1-4 dot-separated integers, so 1.2.3-beta can't ship
-          if ! [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+){0,3}$ ]]; then
-            echo "::error::$VERSION is not a valid extension version (expected X.Y.Z)"
+          # The newest vX.Y.Z tag is the last release. Before the first tag,
+          # fall back to the version in manifest.json.
+          current=$(git tag --list 'v*' --sort=-v:refname | head -n1 | sed 's/^v//')
+          if [ -z "$current" ]; then
+            current=$(jq -r .version manifest.json)
+          fi
+          if ! [[ "$current" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            echo "::error::Current version $current is not X.Y.Z, so it can't be bumped"
             exit 1
           fi
+          major=${BASH_REMATCH[1]}
+          minor=${BASH_REMATCH[2]}
+          patch=${BASH_REMATCH[3]}
+          case "$BUMP" in
+            major) major=$((major + 1)); minor=0; patch=0 ;;
+            minor) minor=$((minor + 1)); patch=0 ;;
+            patch) patch=$((patch + 1)) ;;
+          esac
+          version="$major.$minor.$patch"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "TAG=v$version" >> "$GITHUB_ENV"
+          echo "Releasing v$current -> v$version ($BUMP)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Check version
+        run: |
           if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
             echo "::error::Tag $TAG already exists"
             exit 1

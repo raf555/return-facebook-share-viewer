@@ -459,6 +459,13 @@ function fbsrMain() {
   }
 
   function getFeedbackTarget(article) {
+    // Reels viewer: each reel carries its own id, and the URL only names the
+    // one currently on screen
+    if (reelUnits.has(article)) {
+      const v = article.querySelector('[data-video-id]');
+      return v ? v.getAttribute('data-video-id') : null;
+    }
+
     // Standalone pages: target comes from the URL (one post per page)
     // The photo/video viewer renders its post outside [role="main"], both as a
     // dialog over the feed and as a standalone page. Feed posts inside main
@@ -572,9 +579,40 @@ function fbsrMain() {
 
   // ── Post containers ──────────────────────────────────────────────────────────
 
+  // The Reels viewer (/reel/<id>) stacks reels vertically. None of them use
+  // data-ad-rendering-role; each has a right-hand rail of buttons labelled
+  // "Like, N reactions", "Comment, N comments", "Share, N shares".
+  // Exact "Share" or "Share, N shares": the caption's privacy icon is
+  // labelled "Shared with Public" and would match a plain prefix
+  const REEL_SHARE_BTN = '[role="button"]:is([aria-label="Share"], [aria-label^="Share,"]):not([data-ad-rendering-role])';
+  const reelUnits = new WeakSet();
+
+  // Returns the smallest ancestor of each [data-video-id] that also holds its
+  // rail's Share button: one reel, with its video id and its rail.
+  function findReelContainers(root) {
+    const units = [];
+    if (!location.pathname.startsWith('/reel')) return units;
+    const videos = root.querySelectorAll ? [...root.querySelectorAll('[data-video-id]')] : [];
+    if (root.matches && root.matches('[data-video-id]')) videos.push(root);
+    for (const v of videos) {
+      let el = v;
+      for (let i = 0; i < 20 && el; i++) {
+        el = el.parentElement;
+        if (!el) break;
+        if (!el.querySelector(REEL_SHARE_BTN)) continue;
+        if (el.querySelectorAll('[data-video-id]').length === 1) {
+          reelUnits.add(el);
+          units.push(el);
+        }
+        break;
+      }
+    }
+    return units;
+  }
+
   function findPostContainers(root) {
     root = root || document;
-    const containers = new Set();
+    const containers = new Set(findReelContainers(root));
     const isStandalone = /^\/(watch|photo|reel\/)/.test(location.pathname) ||
       /\/videos\/\d+/.test(location.pathname);
 
@@ -807,6 +845,20 @@ function fbsrMain() {
     link.href = '#';
     link.textContent = count === 1 ? '1 share' : `${count} shares`;
 
+    // In the Reels rail the link matches its neighbours: an icon with the
+    // count under it, abbreviated the way FB does (1K, 2.5M)
+    if (reelUnits.has(article)) {
+      link.setAttribute('aria-label', `See who shared this reel (${link.textContent})`);
+      link.textContent = '';
+      const icon = makeSvgIcon('friends');
+      icon.setAttribute('width', '24');
+      icon.setAttribute('height', '24');
+      const num = document.createElement('span');
+      num.className = 'fbsr-reel-count';
+      num.textContent = formatCount(count);
+      link.append(icon, num);
+    }
+
     // ── Tooltip ──────────────────────────────────────────────────────────────
     let tooltipEl = null;
     let tooltipData = null;
@@ -822,7 +874,10 @@ function fbsrMain() {
       } catch (e) {
         tooltipData = [];
       }
-      if (tooltipEl) renderTooltip(tooltipEl, tooltipData, count);
+      if (tooltipEl) {
+        renderTooltip(tooltipEl, tooltipData, count);
+        positionTooltip(tooltipEl, link);
+      }
     }
 
     function renderTooltip(el, resharers, total) {
@@ -877,6 +932,11 @@ function fbsrMain() {
     function positionTooltip(el, anchor) {
       const r = anchor.getBoundingClientRect();
       let top = window.scrollY + r.bottom + 6;
+      // Open upward when the link sits too low, as in the Reels rail
+      const elH = el.offsetHeight;
+      if (r.bottom + 6 + elH > window.innerHeight - 8 && r.top - 6 - elH > 8) {
+        top = window.scrollY + r.top - 6 - elH;
+      }
       let left = window.scrollX + r.left;
       const elW = el.offsetWidth || 260;
       if (left + elW > window.scrollX + window.innerWidth - 8) {
@@ -934,6 +994,21 @@ function fbsrMain() {
   // ── placeLink ────────────────────────────────────────────────────────────────
 
   function placeLink(article, wrap, idx) {
+    if (reelUnits.has(article)) {
+      // Put the link right under the rail's Share button: climb to the rail
+      // item (the rail is a column of Like, Comment, Share and More)
+      let item = article.querySelector(REEL_SHARE_BTN);
+      while (item && item.parentElement && item.parentElement !== article &&
+        item.parentElement.children.length < 3) {
+        item = item.parentElement;
+      }
+      if (item) {
+        wrap.classList.add('fbsr-reel');
+        item.after(wrap);
+        return;
+      }
+    }
+
     const shareBtn = article.querySelector('[data-ad-rendering-role="share_button"]');
     if (!shareBtn) { article.appendChild(wrap); return; }
 
@@ -999,7 +1074,10 @@ function fbsrMain() {
     };
     Object.assign(document.body.style, { position: 'fixed', top: `-${scrollY}px`, left: '0', right: '0', width: '100%' });
 
+    // Stops prefetching: a detached body reads as scrolled to the bottom
+    let closed = false;
     function close() {
+      closed = true;
       backdrop.remove();
       document.removeEventListener('keydown', onKey);
       Object.assign(document.body.style, prevStyle);
@@ -1018,8 +1096,16 @@ function fbsrMain() {
     let hasMore = true;
     let loading = false;
     let totalRendered = 0;
+    let pagesLoaded = 0;
     let sentinel = null;
     let io = null;
+
+    // FB asks for 10 sharers per page but returns only the ones this viewer
+    // may see, often 1 or 2. Waiting for the user to hit the bottom before
+    // each fetch made big posts crawl, so we prefetch while the bottom is
+    // within this many pixels.
+    const PREFETCH_PX = 800;
+    const nearBottom = () => body.scrollHeight - body.scrollTop - body.clientHeight < PREFETCH_PX;
 
     function showStatus(text) {
       const s = document.createElement('div');
@@ -1040,6 +1126,7 @@ function fbsrMain() {
     }
 
     async function loadMore() {
+      if (closed) return;
       if (loading || !hasMore) {
         log(`modal loadMore: skip (loading=${loading}, hasMore=${hasMore})`);
         return;
@@ -1068,6 +1155,7 @@ function fbsrMain() {
           }
         }
 
+        pagesLoaded++;
         const edges = reshares && reshares.edges || [];
         const pageInfo = reshares && (reshares.page_info || reshares.pageInfo) || {};
         nextCursor = pageInfo.end_cursor || pageInfo.endCursor || null;
@@ -1090,7 +1178,9 @@ function fbsrMain() {
           return;
         }
         if (hasMore) {
-          sentinel = showStatus('Loading more…');
+          // Each page covers about 10 shares, visible or not
+          const checked = Math.min(pagesLoaded * 10, shareCount);
+          sentinel = showStatus(`Loading more… (checked about ${checked} of ${shareCount} shares)`);
           // Recreate IO each time to avoid any quirks with re-observing after
           // the previous sentinel was removed from DOM.
           if (io) io.disconnect();
@@ -1099,15 +1189,11 @@ function fbsrMain() {
               log('modal: sentinel intersecting, calling loadMore');
               loadMore();
             }
-          }, { root: body, threshold: 0.1 });
+          }, { root: body, rootMargin: `0px 0px ${PREFETCH_PX}px 0px`, threshold: 0 });
           io.observe(sentinel);
-          // If the modal body still has no scroll (sentinel is visible from
-          // the start), the IntersectionObserver won't reliably re-fire for
-          // each new sentinel we create. Proactively schedule the next load
-          // so we keep fetching until the body fills up.
-          if (body.scrollHeight <= body.clientHeight) {
-            setTimeout(loadMore, 100);
-          }
+          // The IntersectionObserver doesn't reliably re-fire for each new
+          // sentinel, so keep fetching here while the bottom is still close.
+          if (nearBottom()) setTimeout(loadMore, 100);
         }
       } catch (e) {
         err('modal load failed', e);
@@ -1120,13 +1206,11 @@ function fbsrMain() {
     }
 
     // Scroll-based fallback: IntersectionObserver can be unreliable when
-    // sentinels are rapidly created/removed. Trigger loadMore when the user
-    // scrolls within 200px of the body's bottom.
+    // sentinels are rapidly created/removed.
     body.addEventListener('scroll', () => {
       if (!hasMore || loading) return;
-      const distFromBottom = body.scrollHeight - body.scrollTop - body.clientHeight;
-      if (distFromBottom < 200) {
-        log(`modal: scroll near bottom (dist=${distFromBottom}), calling loadMore`);
+      if (nearBottom()) {
+        log('modal: scroll near bottom, calling loadMore');
         loadMore();
       }
     }, { passive: true });
