@@ -44,7 +44,7 @@ Facebook tabs read the settings when they load. After you change one, click **Re
 Facebook removed the UI for sharing data, but the underlying GraphQL endpoints are still live. The extension:
 
 1. Patches `XMLHttpRequest` and `fetch` at page load, before Facebook's own scripts run, to read every `/api/graphql/` response and index post identifiers and share counts into local maps.
-2. Parses Facebook's server-rendered inline `<script>` JSON to seed those maps with the posts in the initial page.
+2. Parses Facebook's server-rendered inline `<script>` JSON and its in-page Relay store to seed those maps with the posts in the initial page.
 3. Reads session tokens (`fb_dtsg`, `lsd`, `c_user`) from the page for its own API calls.
 4. Finds each post's feedback target (a pfbid or numeric post id) from the DOM, the page URL or the intercepted maps. Facebook fills in a post's permalink only when you hover its timestamp. For posts with no id, the extension focuses the timestamp link once instead, which fills in the permalink without Facebook's date tooltip.
 5. Gets the share count from the intercepted data, or from `CometUFISharesCountTooltipContentQuery` when it isn't cached. Posts with 0 shares get no link.
@@ -69,9 +69,6 @@ An ad's "Sponsored" label isn't a real permalink, so there's no post id to look 
 
 **A few posts still get no link.**
 Some post types expose no id the extension recognizes, even after it focuses their timestamp, and the extension skips them. It also skips the focus step while you type in a comment box or any other field, so it won't take your cursor. Those posts get their link when they scroll back into view with nothing focused.
-
-**Reels need Facebook in English.**
-The extension finds a reel's Share button by its `Share, N shares` label, which Facebook translates.
 
 **Reshares may show the original post's count.**
 When someone reshares a post, Facebook sometimes renders only the original post's pfbid. The extension accepts a pfbid only when it belongs to the post's own author. In a live test of 10 reshares with shares, every count matched Facebook's own.

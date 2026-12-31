@@ -64,6 +64,17 @@ document.dispatchEvent(new CustomEvent('fbsr:settings-request'));
     return null;
   }
 
+  // Id of the video when a story's own permalink is a video or reel URL. A
+  // reshare's own permalink is a normal post URL, so it returns null there.
+  function ownVideoId(story) {
+    for (const url of [story.wwwURL, story.permalink_url]) {
+      if (typeof url !== 'string') continue;
+      const m = url.match(/\/reel\/(\d+)|\/watch\/?\?(?:.*&)?v=(\d+)|\/videos\/(?:[^/]+\/)?(\d+)/);
+      if (m) return m[1] || m[2] || m[3];
+    }
+    return null;
+  }
+
   // Walk the share_count field, skipping attached_story to avoid picking up
   // the original post's count when this object is a reshare.
   function findShareCount(o) {
@@ -79,8 +90,23 @@ document.dispatchEvent(new CustomEvent('fbsr:settings-request'));
 
   // Recursively index post objects. insideAttachedStory prevents us from
   // treating the embedded original's IDs as keys for the outer reshare.
-  function indexResponse(obj, insideAttachedStory) {
+  // outerPostId is the post_id of the nearest enclosing story, if any.
+  function indexResponse(obj, insideAttachedStory, outerPostId) {
     if (!obj || typeof obj !== 'object') return;
+
+    // "video:<id>" is a post in its own right, "embedded:<id>" was seen inside
+    // a reshare. getFeedbackTarget uses these to tell the two apart. A reshare
+    // nests the original under several keys, always with another post_id; FB
+    // also nests a post inside itself, with the same one. Profile timelines
+    // send some stories without a post_id; nested ones can't be told apart, so
+    // skip those.
+    if (typeof obj.post_id === 'string' || obj.__typename === 'Story') {
+      const videoId = ownVideoId(obj);
+      if (videoId && (obj.post_id || !outerPostId)) {
+        const isEmbedded = outerPostId && obj.post_id !== outerPostId;
+        pfbidMap.set(`${isEmbedded ? 'embedded' : 'video'}:${videoId}`, videoId);
+      }
+    }
 
     if (!insideAttachedStory && typeof obj.post_id === 'string') {
       const target = extractTarget(obj);
@@ -111,10 +137,11 @@ document.dispatchEvent(new CustomEvent('fbsr:settings-request'));
       }
     }
 
+    const postId = typeof obj.post_id === 'string' ? obj.post_id : outerPostId;
     for (const k in obj) {
       const v = obj[k];
       if (v && typeof v === 'object') {
-        indexResponse(v, insideAttachedStory || k === 'attached_story');
+        indexResponse(v, insideAttachedStory || k === 'attached_story', postId);
       }
     }
   }
@@ -419,7 +446,7 @@ function fbsrMain() {
   // Reads the share count from server-rendered inline scripts without
   // calling the API. Used as a fallback when the API is rate-limited.
   // Searches for "share_count":{"count":N} within 2KB of the target id.
-  function readNativeShareCount(article, target) {
+  function readInlineShareCount(target) {
     if (!target) return null;
     for (const s of document.querySelectorAll('script:not([src])')) {
       const txt = s.textContent;
@@ -434,27 +461,8 @@ function fbsrMain() {
         pos += String(target).length;
       }
     }
-    // DOM fallback, tightly scoped: find a number ONLY inside the share
-    // button's own aria-label wrapper, never inside sibling Like/Comment
-    // wrappers. FB renders each action as a [aria-label="..."] container
-    // with the number span as a child; for shares, the wrapper has
-    // aria-label="Send this to friends or post it on your profile."
-    const shareBtn = article.querySelector('[data-ad-rendering-role="share_button"]');
-    if (shareBtn) {
-      let wrapper = shareBtn.closest('[aria-label]');
-      if (wrapper) {
-        for (const span of wrapper.querySelectorAll('span[dir="auto"]')) {
-          const txt = span.textContent.trim();
-          const m = txt.match(/^([\d,.]+)\s*([KMk]?)$/);
-          if (m) {
-            let n = parseFloat(m[1].replace(/,/g, ''));
-            if (m[2].toUpperCase() === 'K') n *= 1000;
-            if (m[2].toUpperCase() === 'M') n *= 1000000;
-            if (n > 0) return Math.round(n);
-          }
-        }
-      }
-    }
+    // The number beside the Share button is not used: FB formats it per
+    // language ("1.2K", "1,2 rb"), so it can't be parsed reliably.
     return null;
   }
 
@@ -531,35 +539,22 @@ function fbsrMain() {
     const groupPost = html.match(/\/groups\/[^/]+\/posts\/(\d+)/);
     if (groupPost) return groupPost[1];
 
+    const map = window.__fbsrPfbidMap;
+    if (!map || !map.size) return null;
+
     // 3. Direct video/reel post (uploaded by the actor themselves, not a
-    //    reshare). The watch/reel link is the post's OWN permalink, so its
-    //    id is a valid feedback target.
-    //
-    //    To distinguish from a reshare of a video: FB uses <h4> for the outer
-    //    actor's name and <h5> for an embedded original's actor name on most
-    //    layouts. Reel reshares use a fancy card with <h3> + a link with
-    //    aria-label="See owner profile", AND the reel anchor itself has
-    //    aria-label="Open reel in Reels Viewer". So we treat any of these as
-    //    "embedded original present" → skip the watch/reel id.
-    const hasEmbeddedOriginal =
-      article.querySelector('h5') ||
-      article.querySelector('a[aria-label="See owner profile"]') ||
-      article.querySelector('a[aria-label^="Open reel"]');
-    if (pfbidAnchors.length === 0 && !hasEmbeddedOriginal) {
+    //    reshare). A reshare card links to the same video, so the id counts
+    //    only when FB's data says it is a post's own permalink. If the video
+    //    was also seen inside a reshare, this card could be either one: skip
+    //    it. An <h5> holds an embedded original's actor name.
+    if (pfbidAnchors.length === 0 && !article.querySelector('h5')) {
       const mediaLink = article.querySelector(
         'a[href*="/watch/?v="], a[href*="/watch?v="], a[href*="/reel/"]'
       );
-      if (mediaLink) {
-        const href = mediaLink.getAttribute('href') || '';
-        const watch = href.match(/[?&]v=(\d+)/);
-        if (watch) return watch[1];
-        const reel = href.match(/\/reel\/(\d+)/);
-        if (reel) return reel[1];
-      }
+      const m = mediaLink && mediaLink.getAttribute('href').match(/[?&]v=(\d+)|\/reel\/(\d+)/);
+      const id = m && (m[1] || m[2]);
+      if (id && map.has(`video:${id}`) && !map.has(`embedded:${id}`)) return id;
     }
-
-    const map = window.__fbsrPfbidMap;
-    if (!map || !map.size) return null;
 
     // 4. Group composite key from /groups/<id>/user/<uid>/ DOM links
     const groupUser = html.match(/\/groups\/(\d+)\/user\/(\d+)\//);
@@ -580,15 +575,15 @@ function fbsrMain() {
   // ── Post containers ──────────────────────────────────────────────────────────
 
   // The Reels viewer (/reel/<id>) stacks reels vertically. None of them use
-  // data-ad-rendering-role; each has a right-hand rail of buttons labelled
-  // "Like, N reactions", "Comment, N comments", "Share, N shares".
-  // Exact "Share" or "Share, N shares": the caption's privacy icon is
-  // labelled "Shared with Public" and would match a plain prefix
-  const REEL_SHARE_BTN = '[role="button"]:is([aria-label="Share"], [aria-label^="Share,"]):not([data-ad-rendering-role])';
+  // data-ad-rendering-role; each has a right-hand rail of Like, Comment, Share
+  // and More. Labels are translated, so match on ARIA state: More opens a menu,
+  // Comment expands a panel.
+  const REEL_MORE_BTN = '[role="button"][aria-haspopup="menu"]';
+  const REEL_COMMENT_BTN = '[role="button"][aria-expanded]:not([aria-haspopup])';
   const reelUnits = new WeakSet();
 
   // Returns the smallest ancestor of each [data-video-id] that also holds its
-  // rail's Share button: one reel, with its video id and its rail.
+  // rail's Comment and More buttons: one reel, with its video id and its rail.
   function findReelContainers(root) {
     const units = [];
     if (!location.pathname.startsWith('/reel')) return units;
@@ -599,7 +594,7 @@ function fbsrMain() {
       for (let i = 0; i < 20 && el; i++) {
         el = el.parentElement;
         if (!el) break;
-        if (!el.querySelector(REEL_SHARE_BTN)) continue;
+        if (!el.querySelector(REEL_MORE_BTN) || !el.querySelector(REEL_COMMENT_BTN)) continue;
         if (el.querySelectorAll('[data-video-id]').length === 1) {
           reelUnits.add(el);
           units.push(el);
@@ -619,27 +614,26 @@ function fbsrMain() {
     for (const sb of root.querySelectorAll('[data-ad-rendering-role="share_button"]')) {
       // Walk up from the share button to find the smallest ancestor that
       // logically contains ONE post. Three cases:
-      //   1. Normal post: the story_message/actions ancestor contains exactly
-      //      one profile_name — that's the per-post scope.
+      //   1. Normal post: an ancestor contains exactly one profile_name.
+      //      That's the per-post scope.
       //   2. Multi-share (e.g. "X and Y shared a photo"): the outer container
       //      has multiple profile_names but each share button has its own
       //      inner section with exactly one profile_name. We pick that
       //      inner section so each share button gets its own target.
-      //   3. Fallback: any ancestor with story_message / story-actions.
+      //   3. Fallback: the smallest ancestor with a story_message or any
+      //      profile_name.
       let el = sb;
       let scoped = null;        // smallest ancestor with exactly 1 profile_name
-      let storyAncestor = null; // any ancestor with story_message — fallback
+      let storyAncestor = null; // case 3
       for (let i = 0; i < 15 && el; i++) {
         el = el.parentElement;
         if (!el) break;
-        if (!scoped) {
-          const names = el.querySelectorAll('[data-ad-rendering-role="profile_name"]');
-          if (names.length === 1) scoped = el;
-        }
+        const names = el.querySelectorAll('[data-ad-rendering-role="profile_name"]');
+        if (!scoped && names.length === 1) scoped = el;
         if (!storyAncestor && (
+          names.length > 0 ||
           el.querySelector('[data-ad-rendering-role="story_message"]') ||
-          el.querySelector('[data-ad-preview="message"]') ||
-          el.querySelector('[aria-label^="Actions for this post"]')
+          el.querySelector('[data-ad-preview="message"]')
         )) {
           storyAncestor = el;
         }
@@ -756,9 +750,6 @@ function fbsrMain() {
 
   async function processPost(article) {
     if (processed.has(article)) return;
-    // Skip comment/reply articles
-    const aria = article.getAttribute('aria-label') || '';
-    if (/^(Comment|Reply) by/i.test(aria)) return;
     processed.add(article);
 
     const target = getFeedbackTarget(article);
@@ -773,6 +764,7 @@ function fbsrMain() {
       processed.delete(article);
       setupRetry(article, idx);
       hydrateTimestamp(article);
+      scheduleRelaySeed();
       return;
     }
 
@@ -788,7 +780,7 @@ function fbsrMain() {
         if (data && data.errors && !data.data) {
           // API returned errors (rate limit, permission, etc) — fall back
           const code = data.errors[0] && data.errors[0].code;
-          warn(`#${idx}: API error (code=${code}), trying DOM fallback`);
+          warn(`#${idx}: API error (code=${code}), trying inline JSON`);
           apiFailed = true;
         } else {
           count = data && data.data && data.data.feedback &&
@@ -796,17 +788,17 @@ function fbsrMain() {
           if (scMap && typeof count === 'number') scMap.set(target, count);
         }
       } catch (e) {
-        err(`#${idx}: tooltip query failed, trying DOM fallback`, e);
+        err(`#${idx}: tooltip query failed, trying inline JSON`, e);
         apiFailed = true;
       }
       if (apiFailed) {
         // Read share count from page's inline JSON (server-rendered).
         // Tooltip + modal will still fail while rate-limited, but at least
         // the link appears with the right count and is clickable.
-        const native = readNativeShareCount(article, target);
-        if (typeof native === 'number' && native > 0) {
-          log(`#${idx}: got count ${native} from DOM fallback`);
-          count = native;
+        const inlineCount = readInlineShareCount(target);
+        if (typeof inlineCount === 'number' && inlineCount > 0) {
+          log(`#${idx}: got count ${inlineCount} from inline JSON`);
+          count = inlineCount;
         } else {
           // No fallback available — retry later
           processed.delete(article);
@@ -995,16 +987,15 @@ function fbsrMain() {
 
   function placeLink(article, wrap, idx) {
     if (reelUnits.has(article)) {
-      // Put the link right under the rail's Share button: climb to the rail
-      // item (the rail is a column of Like, Comment, Share and More)
-      let item = article.querySelector(REEL_SHARE_BTN);
-      while (item && item.parentElement && item.parentElement !== article &&
-        item.parentElement.children.length < 3) {
+      // Put the link right above More, which sits under Share. The rail is the
+      // nearest ancestor of More that also holds Comment.
+      let item = article.querySelector(REEL_MORE_BTN);
+      while (item && item.parentElement && !item.parentElement.querySelector(REEL_COMMENT_BTN)) {
         item = item.parentElement;
       }
       if (item) {
         wrap.classList.add('fbsr-reel');
-        item.after(wrap);
+        item.before(wrap);
         return;
       }
     }
@@ -1395,9 +1386,9 @@ function fbsrMain() {
         if (f.reaction_count && typeof f.reaction_count.count === 'number') reactionCount = f.reaction_count.count;
         if (f.share_count && typeof f.share_count.count === 'number') shareCount = f.share_count.count;
       }
-      // Top reaction icons (we use unicode emojis based on the localized name)
+      // Top reaction icons (unicode emojis picked by reaction id)
       const topReactions = (renderer && renderer.top_reactions && renderer.top_reactions.edges) || [];
-      const topReactionIcons = topReactions.slice(0, 3).map(e => e && e.node && e.node.localized_name).filter(Boolean);
+      const topReactionIds = topReactions.slice(0, 3).map(e => e && e.node && e.node.id).filter(Boolean);
 
       const commentCount =
         ufiFeedback.comment_list_renderer &&
@@ -1416,10 +1407,10 @@ function fbsrMain() {
           // Stack reaction icons (up to 3)
           const iconWrap = document.createElement('span');
           iconWrap.className = 'fbsr-reaction-icons';
-          if (topReactionIcons.length) {
-            topReactionIcons.forEach(name => iconWrap.appendChild(makeReactionIcon(name)));
+          if (topReactionIds.length) {
+            topReactionIds.forEach(id => iconWrap.appendChild(makeReactionIcon(id)));
           } else {
-            iconWrap.appendChild(makeReactionIcon('like'));
+            iconWrap.appendChild(makeReactionIcon());
           }
           span.appendChild(iconWrap);
           const countTxt = document.createTextNode(' ' + formatCount(reactionCount));
@@ -1516,23 +1507,20 @@ function fbsrMain() {
   // Returns a colored circle for FB reaction types.
   // Uses a div with background color + a letter abbreviation for simplicity
   // and guaranteed cross-platform consistency.
-  function makeReactionIcon(localizedName) {
-    const n = (localizedName || 'Like').toLowerCase();
-
+  // Keyed by FB's reaction id because its names are translated. Unknown ids
+  // show as Like.
+  function makeReactionIcon(reactionId) {
+    const like = { bg: '#1877f2', label: '👍' };
     const configs = {
-      like: { bg: '#1877f2', label: '👍' },
-      love: { bg: '#f33e58', label: '❤' },
-      care: { bg: '#f7b125', label: '🤗' },
-      haha: { bg: '#f7b125', label: '😂' },
-      wow: { bg: '#f7b125', label: '😮' },
-      sad: { bg: '#f7b125', label: '😢' },
-      angry: { bg: '#e9710f', label: '😡' },
+      '1635855486666999': like,
+      '1678524932434102': { bg: '#f33e58', label: '❤' },
+      '613557422527858': { bg: '#f7b125', label: '🤗' },
+      '115940658764963': { bg: '#f7b125', label: '😂' },
+      '478547315650144': { bg: '#f7b125', label: '😮' },
+      '908563459236466': { bg: '#f7b125', label: '😢' },
+      '444813342392137': { bg: '#e9710f', label: '😡' },
     };
-
-    let cfg = configs.like;
-    for (const [key, val] of Object.entries(configs)) {
-      if (n.includes(key)) { cfg = val; break; }
-    }
+    const cfg = configs[reactionId] || like;
 
     const el = document.createElement('span');
     el.style.cssText = `
@@ -1586,6 +1574,61 @@ function fbsrMain() {
       try { added += window.__fbsrIndexObject(JSON.parse(txt)); } catch (e) { /* not JSON, skip */ }
     }
     if (added) log(`seeded ${added} entries from inline scripts`);
+  }
+
+  // Some of the first posts reach the page through neither an inline script nor
+  // a response we intercept, but FB's Relay store holds every loaded story.
+  // Its module name is FB-internal; if it goes away, the other two sources
+  // still work.
+  function getRelayRecords() {
+    try {
+      const mod = window.require('CometRelayEnvironment');
+      const env = mod.getStore ? mod : mod.default;
+      return env.getStore().getSource();
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function seedFromRelayStore() {
+    if (window.__FBSR_DISABLE_SEEDING || typeof window.__fbsrIndexObject !== 'function') return;
+    const records = getRelayRecords();
+    if (!records) return;
+
+    const stories = [];
+    const attachedIds = new Set();
+    for (const id of records.getRecordIDs()) {
+      const rec = records.get(id);
+      if (!rec || rec.__typename !== 'Story') continue;
+      if (rec.attached_story) attachedIds.add(rec.attached_story.__ref);
+      // Only top-level stories were fetched with an attached_story field, null
+      // or not. The rest are originals nested in a reshare's attachment.
+      if (rec.post_id && rec.attached_story !== undefined) stories.push(rec);
+    }
+
+    // Rebuild the shape a GraphQL response has, which is what the indexer reads
+    const toStory = (rec) => ({
+      __typename: 'Story',
+      post_id: rec.post_id,
+      wwwURL: rec['url(site:"www")'],
+      permalink_url: rec.url,
+      actors: ((rec.actors && rec.actors.__refs) || []).map((id) => ({ id })),
+    });
+    const added = window.__fbsrIndexObject(stories
+      .filter((rec) => !attachedIds.has(rec.__id))
+      .map((rec) => {
+        const attached = rec.attached_story && records.get(rec.attached_story.__ref);
+        return { ...toStory(rec), attached_story: attached ? toStory(attached) : null };
+      }));
+    if (added) log(`seeded ${added} entries from the Relay store`);
+  }
+
+  // Unresolved posts are re-checked on every DOM change, so limit how often
+  // they can trigger a walk over the store
+  let relaySeedTimer = null;
+  function scheduleRelaySeed() {
+    if (relaySeedTimer) return;
+    relaySeedTimer = setTimeout(() => { relaySeedTimer = null; seedFromRelayStore(); }, 2000);
   }
 
   // ── Scan & observe ───────────────────────────────────────────────────────────
